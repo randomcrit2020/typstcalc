@@ -257,5 +257,122 @@ class SubstitutedGroupingTests(unittest.TestCase):
         self.assertEqual(self.sub("5+3-1"), r"5 + 3 - 1")
 
 
+class BreakTreeTests(unittest.TestCase):
+    """Long rows carry a tree of break points for Typst to measure and break."""
+
+    def setUp(self):
+        self.ns = {"ureg": typstcalc.ureg}
+
+    def tree(self, expression):
+        return typstcalc._node(typstcalc._symbolic_latex(expression))
+
+    def items(self, node):
+        return [(separator, start, child) for separator, _, start, child in node[1]]
+
+    def test_flat_text_is_the_unbroken_expression(self):
+        expression = "sqrt((a/b)**2 + c*(d - e)) + max(a, b, c)/f - abs(g)*2"
+        latex = typstcalc._symbolic_latex(expression)
+
+        self.assertEqual(
+            latex,
+            r"\sqrt{\left(\frac{a}{b}\right)^{2} + c \left(d - e\right)}"
+            r" + \frac{\max\left(a, b, c\right)}{f} - \left|g\right| \cdot 2",
+        )
+        self.assertEqual(typstcalc._flat_latex(latex.node), latex)
+
+    def test_sum_terms_are_break_points_with_leading_operators(self):
+        node = self.tree("a + b - c")
+
+        self.assertEqual(node[0], "s")
+        self.assertEqual(
+            self.items(node),
+            [("", "", "a"), (" + ", r"+\: ", "b"), (" - ", r"-\: ", "c")],
+        )
+
+    def test_product_factors_break_with_a_times_sign(self):
+        node = self.tree("2*a*(b + c)")
+
+        self.assertEqual(
+            [(separator, start) for separator, start, _ in self.items(node)],
+            [("", ""), (" ", r"\times\: "), (" ", r"\times\: ")],
+        )
+        self.assertEqual(node[1][2][3][0], "w")
+
+    def test_unit_never_leaves_its_value(self):
+        self.assertEqual(self.tree("5*ureg.kN"), r"5\ \mathrm{kN}")
+        self.assertEqual(
+            typstcalc._node(typstcalc._substituted_latex("2*5*ureg.kN", self.ns)),
+            ("s", (("", "", "", "2"), (r" \cdot ", "", r"\times\: ", r"5\ \mathrm{kN}")), "prod"),
+        )
+
+    def test_group_keeps_delimiters_and_exponent_around_its_body(self):
+        node = self.tree("(a + b)**2")
+
+        self.assertEqual((node[0], node[1], node[3]), ("w", r"\left(", r"\right)^{2}"))
+        self.assertEqual(node[2][0], "s")
+
+    def test_fraction_and_radical_expose_their_parts(self):
+        fraction = self.tree("(a + b)/c")
+        radical = self.tree("sqrt(a + b)")
+
+        self.assertEqual(fraction[0], "f")
+        self.assertEqual(fraction[1][0], "s")
+        self.assertEqual(fraction[2], "c")
+        self.assertEqual((radical[1], radical[3]), (r"\sqrt{", "}"))
+
+    def test_function_arguments_break_after_the_comma(self):
+        node = self.tree("max(a, b)")
+
+        self.assertEqual(node[1], r"\max\left(")
+        self.assertEqual(
+            node[2][1], (("", "", "", "a"), (", ", ",", "", "b"))
+        )
+
+    def test_wrap_option_keeps_stacked_arguments_unbreakable(self):
+        latex = typstcalc._symbolic_latex("max(a, b, c)", wrap_functions=True)
+
+        self.assertEqual(latex, r"\max\left(\substack{a, b\\c}\right)")
+        self.assertFalse(typstcalc._has_break_points(typstcalc._node(latex)))
+
+    def test_breakable_trail_is_emitted_as_a_tree(self):
+        rows = [
+            typstcalc.CalcRow("x", typstcalc._symbolic_latex("a + b"), "Sum"),
+            typstcalc.CalcRow("", "3"),
+        ]
+
+        output = typstcalc.typst_calc_block(rows)
+
+        self.assertIn(
+            '((lhs: "x", rows: (("s", (("", "", "", "a"), '
+            '(" + ", "", "+\\\\: ", "b"), )), "3", )), "Sum"),',
+            output,
+        )
+        self.assertNotIn("mitex(", output)
+
+    def test_trail_without_break_points_stays_finished_latex(self):
+        rows = [typstcalc.CalcRow("x", typstcalc._symbolic_latex("a/b"), "Ratio")]
+
+        output = typstcalc.typst_calc_block(rows)
+
+        self.assertIn(
+            '(mitex("\\\\begin{aligned}\\nx &= \\\\frac{a}{b}\\n\\\\end{aligned}"), "Ratio")',
+            output,
+        )
+
+    def test_nobreak_option_emits_finished_latex(self):
+        rows = [typstcalc.CalcRow("x", typstcalc._symbolic_latex("a + b"), "Sum")]
+
+        output = typstcalc.typst_calc_block(rows, auto_break=False)
+
+        self.assertIn(
+            '(mitex("\\\\begin{aligned}\\nx &= a + b\\n\\\\end{aligned}"), "Sum")',
+            output,
+        )
+
+    def test_preamble_breaks_before_it_scales(self):
+        self.assertIn("#let calc-lines", typstcalc.TYPST_PREAMBLE)
+        self.assertIn("min-scale: 0.9", typstcalc.TYPST_PREAMBLE)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -118,9 +118,12 @@ Typst layout:
 1. Python and Pint evaluate the expression and handle quantities and units.
 2. The expression renderer uses SymPy's LaTeX printer where needed to produce
    LaTeX mathematical notation for symbols, values, and equations.
-3. The magic sends each equation cell through `#mitex(...)`.
+3. The magic sends each equation cell through MiTeX, together with the places
+   where a long row may be broken.
 4. Native Typst grid columns position the complete MiTeX-aligned equation and
-   its wrapping description inside the available text width.
+   its wrapping description inside the available text width. Typst measures a
+   row that does not fit and breaks it into lines (see
+   [Long expressions](#long-expressions)).
 5. During Typst compilation, MiTeX interprets only the mathematical cells;
    Typst handles comment wrapping, alignment, column widths, and page margins.
 
@@ -511,7 +514,59 @@ A_g | Gross section area used in the resistance check
 
 ## Long expressions
 
-Add `wrap` to split long function argument lists into shorter rendered lines:
+A row that is wider than the equation column is broken into lines
+automatically, at full size, instead of being shrunk until it fits. Nothing
+has to be marked in the notebook:
+
+```python
+%%typstcalc
+f_2 = ((M_b2 / S_w)**2 + (T_2 / (2 * S_w))**2)**0.5 + C_u / (pi * D_c * 0.707 * w_s) >> ureg.MPa
+```
+
+$$
+\begin{aligned}
+f_2 &= \left(\left(\frac{M_{b,2}}{S_w}\right)^{2} + \left(\frac{T_2}{2 S_w}\right)^{2}\right)^{0.5} + \frac{C_u}{\pi D_c \cdot 0.707 w} \\
+&= \left(\left(\frac{1.63\ \mathrm{kN \cdot m}}{9.02\ \mathrm{cm}^{3}}\right)^{2} + \left(\frac{0.52\ \mathrm{kN \cdot m}}{2 \cdot 9.02\ \mathrm{cm}^{3}}\right)^{2}\right)^{0.5} \\
+&\phantom{{}={}} + \frac{12\ \mathrm{kN}}{\pi \cdot 57\ \mathrm{mm} \cdot 0.707 \cdot 5\ \mathrm{mm}} \\
+&= 201.9\ \mathrm{MPa}
+\end{aligned}
+$$
+
+Python does not guess widths. It sends each row as a tree of the places where
+the expression may be broken, and Typst measures the candidate lines with the
+real fonts in the real column:
+
+- Each row is broken on its own, so a symbolic row that fits stays on one line
+  even when its substituted row needs two.
+- A sum breaks before `+` or `−`, and the operator opens the continuation line.
+- A product breaks between factors, and the continuation line opens with `×`,
+  which stays visible where an implicit product or a dot would not. A unit
+  never leaves its value.
+- `max`/`min` arguments break after a comma.
+- Terms fill each line in order. Once the number of lines is known, they are
+  redistributed over that same number of lines so the last one is not left
+  with a single short term.
+- When one term alone is too wide, its own contents are broken inside its
+  delimiters: lines are stacked inside the parentheses (which keep their
+  exponent), under the radical, or above and below the fraction bar. A long
+  product inside a sum continues on indented `×` lines.
+
+Breaking a row makes its equation taller, and that interacts with page
+breaks. A variable's complete trail (symbolic row, substitution and result,
+with all their continuation lines) is never split between two pages: when it
+does not fit in what is left of a page, it moves to the next one together
+with its description. Page breaks fall between variables, as before.
+
+A row that overflows by less than 10 % is scaled instead of broken, because
+that reduction is hardly visible; `calc-block` takes that limit as
+`min-scale` (default `0.9`). Scaling remains the last resort for a row that
+still does not fit after every break, such as one long unbreakable symbol.
+
+Add `nobreak` (aliases: `no-break`, `nobreaks`, `no-breaks`) to a cell to keep
+every row on one line and scale it to fit, as earlier versions did.
+
+Add `wrap` to stack long function argument lists two per line in a compact
+size, whether or not the row fits:
 
 ```python
 %%typstcalc wrap
@@ -524,17 +579,27 @@ Equivalent option names include `breaks`, `linebreaks`, and `autobreaks`.
 
 Generated output uses raw Typst blocks containing row data passed to
 `#calc-block(...)`. `typstcalc` automatically emits the required MiTeX import,
-`calc-fit`, and `calc-block` definitions before the first rendered calculation
-in each IPython session. A normal notebook therefore does **not** need to copy
-or maintain a Typst preamble manually.
+the line-breaking helpers, and the `calc-fit` and `calc-block` definitions
+before the first rendered calculation in each IPython session. A normal
+notebook therefore does **not** need to copy or maintain a Typst preamble
+manually.
 
-The automatically emitted template is equivalent to:
+The layout part of the automatically emitted template is equivalent to the
+following. The line-breaking helpers it calls (`calc-eq`, `calc-lines` and
+their support functions) are left out here; the complete text is
+`TYPST_PREAMBLE` in `typstcalc.py`.
 
 ```typst
 #import "@preview/mitex:0.2.7": *
 
-#let calc-fit(body, side: left) = layout(size => {
-  let boxed = box(body)
+#let calc-fit(body, side: left, min-scale: 0.9) = layout(size => {
+  let boxed = if type(body) == dictionary {
+    // A break tree: keep it whole if it fits (almost), else break it.
+    let whole = box(calc-eq(body, none))
+    if measure(whole).width * min-scale <= size.width { whole } else {
+      box(calc-eq(body, size.width))
+    }
+  } else { box(body) }
   let natural = measure(boxed)
   let fitted = if natural.width > size.width {
     let factor = size.width / natural.width
@@ -543,7 +608,7 @@ The automatically emitted template is equivalent to:
   align(side, fitted)
 })
 
-#let calc-block(rows, note-align: left) = block(
+#let calc-block(rows, note-align: left, min-scale: 0.9) = block(
   width: 100%,
   above: 12pt,
   below: 12pt,
@@ -553,7 +618,7 @@ The automatically emitted template is equivalent to:
     let equation = row.at(0)
     let note = row.at(1)
     let equation-label = if row.len() > 2 { row.at(2) } else { none }
-    let fitted-equation = calc-fit(equation, side: center)
+    let fitted-equation = calc-fit(equation, side: center, min-scale: min-scale)
     let equation-body = if equation-label == none {
       fitted-equation
     } else {
@@ -581,9 +646,12 @@ The automatically emitted template is equivalent to:
 The fractional columns consume only the width available inside the document's
 text area, so changing the page size or margins does not require hard-coded
 equation widths. Each variable's symbolic equation, substitution, and result
-remain in one MiTeX `aligned` group; `calc-fit` therefore scales that complete
-group only when it is wider than the assigned equation column, preserving its
-equals alignment and consistent typography. Comments remain native Typst text
+remain in one MiTeX `aligned` group, so its equals signs stay aligned and its
+typography consistent. The first element of a row is either finished content
+(`mitex(...)`, for a trail with nothing to break) or a dictionary
+`(lhs: ..., rows: ...)` holding the break tree of each row; `calc-fit` breaks
+the latter into lines as described under [Long expressions](#long-expressions)
+and scales the complete group only as a last resort. Comments remain native Typst text
 in a wide column anchored at the right page margin. They are left-aligned by
 default for readable multiline wrapping; set `note-align: right` if a
 right-aligned text edge is preferred. The vertical `inset` is included in the
@@ -602,6 +670,9 @@ P = 120 * ureg.kN  # Applied load
 Equivalent suppression options are `nopreamble`, `manual-preamble`, and
 `manualpreamble`. The choice applies to the rest of the current IPython
 session. Use it only when the document deliberately owns a custom template.
+A custom `calc-block` receives the dictionary form described above for
+breakable trails; add `nobreak` to the cells if it only handles finished
+content.
 
 The magic automatically divides large calculation groups into page-friendly
 blocks and rebalances short trailing blocks while keeping each variable

@@ -76,8 +76,164 @@ WRAPPED_FUNCTION_ARGS_PER_ROW = 2
 TYPST_PREAMBLE = r'''```{=typst}
 #import "@preview/mitex:0.2.7": *
 
-#let calc-fit(body, side: left) = layout(size => {
-  let boxed = box(body)
+// Lines stacked inside delimiters (a broken sum in parentheses, under a
+// radical or over a fraction bar), centred on the math axis.
+#let calc-stack(arg0: none, it) = context {
+  let level = if type(arg0) == content and arg0.has("text") { arg0.text } else { "0" }
+  let styled = if level == "0" { math.display(it) } else if level == "1" {
+    math.inline(it)
+  } else if level == "2" { math.script(it) } else { math.sscript(it) }
+  let lines = pad(y: 0.4em, block(math.op(styled)))
+  box(baseline: measure(lines).height / 2 - 0.25em, lines)
+}
+#let calc-scope = mitex-scope + (alignedat: calc-stack)
+#let calc-math(latex) = math.equation(
+  block: true,
+  eval("$" + mitex-convert(latex) + "$", scope: calc-scope),
+)
+#let calc-styles = ("", "\\textstyle ", "\\scriptstyle ", "\\scriptscriptstyle ")
+
+// A break tree is a LaTeX string, ("s", items) for a sum, product or argument
+// list with items (separator, break-end, break-start, tree), ("w", before,
+// tree, after) for delimiters, or ("f", numerator, denominator).
+#let calc-flat(node) = {
+  if type(node) == str { node } else if node.at(0) == "s" {
+    node.at(1).map(item => item.at(0) + calc-flat(item.at(3))).join()
+  } else if node.at(0) == "w" {
+    node.at(1) + calc-flat(node.at(2)) + node.at(3)
+  } else { "\\frac{" + calc-flat(node.at(1)) + "}{" + calc-flat(node.at(2)) + "}" }
+}
+
+#let calc-join(lines, level) = if lines.len() == 1 { lines.first() } else {
+  (
+    "\\begin{alignedat}{" + str(level) + "}"
+      + lines.map(line => "&" + line).join("\\\\")
+      + "\\end{alignedat}"
+  )
+}
+
+// Break a tree into lines no wider than `width`, measuring every candidate
+// line as it will be typeset.  Terms fill each line in order; when one term
+// alone is too wide, its own contents are broken inside its delimiters.
+#let calc-lines(node, width, level) = {
+  if type(node) == str { return (node,) }
+  let level = calc.min(level, 3)
+  let w(latex) = measure(calc-math(calc-styles.at(level) + latex)).width
+  let flat = calc-flat(node)
+  let flat-width = w(flat)
+  if flat-width <= width { return (flat,) }
+  if node.at(0) == "w" {
+    let body = node.at(2)
+    let inside = width - (flat-width - w(calc-flat(body)))
+    return (node.at(1) + calc-join(calc-lines(body, inside, level), level) + node.at(3),)
+  }
+  if node.at(0) == "f" {
+    let inner = calc.min(level + 1, 3)
+    let wi(part) = measure(calc-math(calc-styles.at(inner) + calc-flat(part))).width
+    let inside = width - (flat-width - calc.max(wi(node.at(1)), wi(node.at(2))))
+    let parts = node.slice(1).map(part => calc-join(calc-lines(part, inside, inner), inner))
+    return ("\\frac{" + parts.at(0) + "}{" + parts.at(1) + "}",)
+  }
+  let pack(limit) = {
+    let lines = ()
+    let widths = ()
+    let current = none
+    let current-width = 0pt
+    let closed = false
+    let nested = false
+    for (index, item) in node.at(1).enumerate() {
+      let (separator, break-end, break-start, child) = item
+      let child-flat = calc-flat(child)
+      if current != none and not closed {
+        let candidate = current + separator + child-flat
+        let candidate-width = w(candidate)
+        if candidate-width <= limit {
+          current = candidate
+          current-width = candidate-width
+          continue
+        }
+      }
+      if current != none {
+        lines.push(current + break-end)
+        widths.push(current-width)
+      }
+      closed = false
+      let lead = if index == 0 { separator } else { break-start }
+      current = lead + child-flat
+      current-width = w(current)
+      if current-width > width and type(child) != str {
+        let inside = width - (current-width - w(child-flat))
+        let broken = calc-lines(child, inside, level)
+        nested = true
+        if child.at(0) == "s" and broken.len() > 1 {
+          // A chain broken inside another (a long product within a sum):
+          // indent its continuation lines and start the next term on a
+          // fresh line.
+          lines.push(lead + broken.first())
+          widths.push(width)
+          for line in broken.slice(1, -1) {
+            lines.push("\\quad " + line)
+            widths.push(width)
+          }
+          current = "\\quad " + broken.last()
+          closed = true
+        } else {
+          current = lead + calc-join(broken, level)
+        }
+        current-width = w(current)
+      }
+    }
+    lines.push(current)
+    widths.push(current-width)
+    (lines, widths, nested)
+  }
+  let (lines, widths, nested) = pack(width)
+  if lines.len() > 1 and not nested {
+    // Same number of lines with the narrowest block: no orphan last line.
+    let low = widths.sum() / lines.len()
+    let high = width
+    for _ in range(3) {
+      let middle = (low + high) / 2
+      let (balanced, ..) = pack(middle)
+      if balanced.len() == lines.len() {
+        lines = balanced
+        high = middle
+      } else { low = middle }
+    }
+  }
+  lines
+}
+
+// One variable's equation trail: (lhs: latex, rows: break trees).  With
+// `width: none` every row stays on one line.
+#let calc-eq(equation, width) = {
+  let lead = if width == none { 0pt } else {
+    (
+      measure(calc-math("\\begin{aligned}" + equation.lhs + " &= 0\\end{aligned}")).width
+        - measure(calc-math("0")).width
+    )
+  }
+  let rows = ()
+  for (index, node) in equation.rows.enumerate() {
+    let lines = if width == none { (calc-flat(node),) } else {
+      calc-lines(node, width - lead, 0)
+    }
+    rows.push((if index == 0 { equation.lhs + " " } else { "" }) + "&= " + lines.first())
+    for line in lines.slice(1) { rows.push("&\\phantom{{}={}} " + line) }
+  }
+  calc-math("\\begin{aligned}\n" + rows.join("\\\\\n") + "\n\\end{aligned}")
+}
+
+// Fit an equation to its column.  Break trees are broken into lines when
+// the equation would have to shrink below `min-scale`; what still does not
+// fit (or any finished content) is scaled down.
+#let calc-fit(body, side: left, min-scale: 0.9) = layout(size => {
+  let boxed = if type(body) == dictionary {
+    let whole = box(calc-eq(body, none))
+    if measure(whole).width * min-scale <= size.width { whole } else {
+      box(calc-eq(body, size.width))
+    }
+  } else { box(body) }
   let natural = measure(boxed)
   let fitted = if natural.width > size.width {
     let factor = size.width / natural.width
@@ -86,7 +242,7 @@ TYPST_PREAMBLE = r'''```{=typst}
   align(side, fitted)
 })
 
-#let calc-block(rows, note-align: left) = block(
+#let calc-block(rows, note-align: left, min-scale: 0.9) = block(
   width: 100%,
   above: 12pt,
   below: 12pt,
@@ -96,7 +252,7 @@ TYPST_PREAMBLE = r'''```{=typst}
     let equation = row.at(0)
     let note = row.at(1)
     let equation-label = if row.len() > 2 { row.at(2) } else { none }
-    let fitted-equation = calc-fit(equation, side: center)
+    let fitted-equation = calc-fit(equation, side: center, min-scale: min-scale)
     let equation-body = if equation-label == none {
       fitted-equation
     } else {
@@ -243,8 +399,157 @@ def _unit_latex_from_ast(node):
     return format(unit, "~L")
 
 
+class _Tex(str):
+    """Flat LaTeX that also remembers where it may be broken across lines.
+
+    The string value is the unbroken expression, so every caller that only
+    needs text keeps working.  ``node`` is the break tree sent to Typst, which
+    measures the real widths and decides the line breaks:
+
+    * ``str``: LaTeX that is never broken.
+    * ``("s", items, kind)``: a sum, product or argument list.  Each item is
+      ``(separator, break_end, break_start, node)``; the separator joins the
+      item to the previous one on the same line, ``break_end`` closes the
+      previous line and ``break_start`` opens the new one when the item moves
+      to a continuation line.
+    * ``("w", before, node, after)``: delimiters around a node, such as
+      parentheses with their exponent or a radical.
+    * ``("f", numerator, denominator)``: a fraction.
+    """
+
+    def __new__(cls, node):
+        text = super().__new__(cls, _flat_latex(node))
+        text.node = node
+        return text
+
+
+def _flat_latex(node):
+    """Return the unbroken LaTeX of a break tree."""
+
+    if isinstance(node, str):
+        return node
+    if node[0] == "s":
+        return "".join(
+            separator + _flat_latex(child) for separator, _, _, child in node[1]
+        )
+    if node[0] == "w":
+        return node[1] + _flat_latex(node[2]) + node[3]
+    return rf"\frac{{{_flat_latex(node[1])}}}{{{_flat_latex(node[2])}}}"
+
+
+def _node(text):
+    return getattr(text, "node", None) or str(text)
+
+
+def _tex(node):
+    return node if isinstance(node, str) else _Tex(node)
+
+
+def _has_break_points(node):
+    """Tell whether a break tree offers at least one place to break."""
+
+    if isinstance(node, str):
+        return False
+    if node[0] == "s":
+        return len(node[1]) > 1 or any(
+            _has_break_points(child) for _, _, _, child in node[1]
+        )
+    if node[0] == "w":
+        return _has_break_points(node[2])
+    return _has_break_points(node[1]) or _has_break_points(node[2])
+
+
+def _append_node(node, suffix):
+    """Attach unbreakable LaTeX (a unit, an exponent) after a node."""
+
+    if isinstance(node, str):
+        return node + suffix
+    if node[0] == "w":
+        return ("w", node[1], node[2], node[3] + suffix)
+    if node[0] == "f":
+        return ("w", "", node, suffix)
+    items = list(node[1])
+    separator, break_end, break_start, child = items[-1]
+    items[-1] = (separator, break_end, break_start, _append_node(child, suffix))
+    return ("s", tuple(items), node[2])
+
+
+def _prepend_node(prefix, node):
+    """Attach unbreakable LaTeX (a sign, a unit) before a node."""
+
+    if isinstance(node, str):
+        return prefix + node
+    if node[0] == "w":
+        return ("w", prefix + node[1], node[2], node[3])
+    if node[0] == "f":
+        return ("w", prefix, node, "")
+    items = list(node[1])
+    separator, break_end, break_start, child = items[0]
+    items[0] = (separator, break_end, break_start, _prepend_node(prefix, child))
+    return ("s", tuple(items), node[2])
+
+
+def _suffix_latex(text, suffix):
+    return _tex(_append_node(_node(text), suffix))
+
+
+def _prefix_latex(prefix, text):
+    return _tex(_prepend_node(prefix, _node(text)))
+
+
+def _group_latex(before, text, after):
+    """Enclose text in delimiters that keep a broken body unambiguous."""
+
+    return _Tex(("w", before, _node(text), after))
+
+
+def _frac_latex(numerator, denominator):
+    return _Tex(("f", _node(numerator), _node(denominator)))
+
+
+# Operator that opens a continuation line, by the separator used when the
+# item stays on the same line.  A product broken across lines shows a times
+# sign, which stays visible where an implicit product or a dot would not.
+_BREAK_START = {
+    " + ": r"+\: ",
+    " - ": r"-\: ",
+    " ": r"\times\: ",
+    r" \cdot ": r"\times\: ",
+    ", ": "",
+}
+_BREAK_END = {", ": ","}
+
+
+def _chain_items(text, kind):
+    node = _node(text)
+    if not isinstance(node, str) and node[0] == "s" and node[2] == kind:
+        return list(node[1])
+    return [("", "", "", node)]
+
+
+def _chain_latex(kind, left, separator, right):
+    """Join two operands of a sum, product or argument list.
+
+    Operands of the same kind are merged into one flat list, so a long chain
+    can be broken before any of its terms.
+    """
+
+    items = _chain_items(left, kind)
+    tail = _chain_items(right, kind)
+    items.append(
+        (
+            separator,
+            _BREAK_END.get(separator, ""),
+            _BREAK_START[separator],
+            tail[0][3],
+        )
+    )
+    items.extend(tail[1:])
+    return _Tex(("s", tuple(items), kind))
+
+
 def _wrap_latex(text):
-    return rf"\left({text}\right)"
+    return _group_latex(r"\left(", text, r"\right)")
 
 
 def _needs_power_wrap_latex(text):
@@ -325,7 +630,35 @@ def _row_groups(rows):
     return groups
 
 
-def typst_calc_block(rows):
+def _typst_break_tree(node):
+    """Serialize a break tree as nested Typst arrays."""
+
+    if isinstance(node, str):
+        return _typst_string(node)
+    if node[0] == "s":
+        items = "".join(
+            f"({_typst_string(separator)}, {_typst_string(break_end)}, "
+            f"{_typst_string(break_start)}, {_typst_break_tree(child)}), "
+            for separator, break_end, break_start, child in node[1]
+        )
+        return f'("s", ({items}))'
+    if node[0] == "w":
+        return (
+            f'("w", {_typst_string(node[1])}, {_typst_break_tree(node[2])}, '
+            f"{_typst_string(node[3])})"
+        )
+    return f'("f", {_typst_break_tree(node[1])}, {_typst_break_tree(node[2])})'
+
+
+def _breakable_equation(group):
+    """Serialize an equation trail so Typst can break its long rows."""
+
+    lhs = group[0].lhs
+    trees = "".join(f"{_typst_break_tree(_node(row.rhs))}, " for row in group)
+    return f"(lhs: {_typst_string(lhs)}, rows: ({trees}))"
+
+
+def typst_calc_block(rows, auto_break=True):
     """Serialize rows for the native Typst calculation grid.
 
     Each variable's complete equation trail remains in one MiTeX ``aligned``
@@ -333,21 +666,28 @@ def typst_calc_block(rows):
     Descriptions are emitted as plain Typst strings so the document can wrap
     and align them without allowing the block to exceed its text area; only
     their ``$...$`` segments become inline MiTeX math.
+
+    A trail with a sum, product or argument list is emitted as a break tree
+    instead of finished LaTeX.  Typst then measures it in the real column and
+    moves terms to continuation lines only when the row does not fit.
     """
 
     output = ["```{=typst}", "#calc-block(("]
     for group in _row_groups(rows):
         first = group[0]
-        equation_rows = []
-        for index, row in enumerate(group):
-            if index == 0 and row.lhs:
-                equation_rows.append(f"{row.lhs} &= {row.rhs}")
-            else:
-                equation_rows.append(f"&= {row.rhs}")
-        equation_latex = (r"\\" + "\n").join(equation_rows)
-        equation = _mitex_content(
-            "\\begin{aligned}\n" + equation_latex + "\n\\end{aligned}"
-        )
+        if auto_break and any(_has_break_points(_node(row.rhs)) for row in group):
+            equation = _breakable_equation(group)
+        else:
+            equation_rows = []
+            for index, row in enumerate(group):
+                if index == 0 and row.lhs:
+                    equation_rows.append(f"{row.lhs} &= {row.rhs}")
+                else:
+                    equation_rows.append(f"&= {row.rhs}")
+            equation_latex = (r"\\" + "\n").join(equation_rows)
+            equation = _mitex_content(
+                "\\begin{aligned}\n" + equation_latex + "\n\\end{aligned}"
+            )
         description = _short_description(first.description)
         note = _typst_note(description) if description else "none"
         if first.equation_label:
@@ -359,17 +699,22 @@ def typst_calc_block(rows):
     return "\n".join(output)
 
 
-def aligned_block(rows, max_rows=MAX_ALIGNED_ROWS_PER_BLOCK):
+def aligned_block(rows, max_rows=MAX_ALIGNED_ROWS_PER_BLOCK, auto_break=True):
     blocks = []
     for chunk in _chunk_aligned_rows(rows, max_rows=max_rows):
-        blocks.append(typst_calc_block(chunk))
+        blocks.append(typst_calc_block(chunk, auto_break=auto_break))
     return "\n\n".join(blocks)
 
 
-def typst_output(rows, max_rows=MAX_ALIGNED_ROWS_PER_BLOCK, include_preamble=False):
+def typst_output(
+    rows,
+    max_rows=MAX_ALIGNED_ROWS_PER_BLOCK,
+    include_preamble=False,
+    auto_break=True,
+):
     """Build self-contained raw Typst output for one calculation cell."""
 
-    calculations = aligned_block(rows, max_rows=max_rows)
+    calculations = aligned_block(rows, max_rows=max_rows, auto_break=auto_break)
     if include_preamble:
         return f"{TYPST_PREAMBLE}\n\n{calculations}"
     return calculations
@@ -471,6 +816,7 @@ def register(ipython):
         define_mode = bool(options & {"define", "definitions", "defs", "vars"})
         wrap_functions = bool(options & {"wrap", "breaks", "linebreaks", "autobreaks", "auto-breaks", "cortes"})
         keep_aligned = bool(options & {"align", "aligned", "together"})
+        auto_break = not options & {"nobreak", "no-break", "nobreaks", "no-breaks"}
         manual_preamble = bool(
             options
             & {
@@ -537,6 +883,7 @@ def register(ipython):
                 output_rows,
                 max_rows=max_rows,
                 include_preamble=not preamble_emitted,
+                auto_break=auto_break,
             )
             preamble_emitted = True
             display(Markdown(output))
@@ -854,6 +1201,17 @@ def _wrap_function_args(args, args_per_row=WRAPPED_FUNCTION_ARGS_PER_ROW):
     return r"\substack{" + r"\\".join(rows) + "}"
 
 
+def _function_latex(name, args, wrap_functions=False):
+    """Render ``max``/``min`` with arguments that may move to a new line."""
+
+    if wrap_functions:
+        return rf"\{name}\left({_wrap_function_args(args)}\right)"
+    body = args[0]
+    for arg in args[1:]:
+        body = _chain_latex("args", body, ", ", arg)
+    return _group_latex(rf"\{name}\left(", body, r"\right)")
+
+
 def _edge_leaf(node, side):
     """Return the leftmost or rightmost printed leaf of a product chain."""
     while True:
@@ -880,12 +1238,13 @@ def _symbolic_product_latex(left_node, right_node, left, right):
     left_is_unit = _unit_latex_from_ast(left_node) is not None
     right_is_unit = _unit_latex_from_ast(right_node) is not None
     if right_is_unit and not left_is_unit:
-        return rf"{left}\ {right}"
+        # A unit never leaves the value it belongs to.
+        return _suffix_latex(left, rf"\ {right}")
     right_leaf = _edge_leaf(right_node, "left")
     left_ends_in_unit = _unit_latex_from_ast(_edge_leaf(left_node, "right")) is not None
     if _is_numeric_leaf(right_leaf) or left_ends_in_unit or left_is_unit:
-        return rf"{left} \cdot {right}"
-    return f"{left} {right}"
+        return _chain_latex("prod", left, r" \cdot ", right)
+    return _chain_latex("prod", left, " ", right)
 
 
 def _symbol_latex_from_ast(node, wrap_functions=False):
@@ -905,45 +1264,51 @@ def _symbol_latex_from_ast(node, wrap_functions=False):
     if isinstance(node, ast.UnaryOp):
         value = _symbol_latex_from_ast(node.operand, wrap_functions)
         if isinstance(node.op, ast.USub):
-            return f"-{_wrap_latex(value) if _needs_group(node.operand) else value}"
+            if _needs_group(node.operand):
+                value = _wrap_latex(value)
+            return _prefix_latex("-", value)
         return value
     if isinstance(node, ast.BinOp):
         left = _symbol_latex_from_ast(node.left, wrap_functions)
         right = _symbol_latex_from_ast(node.right, wrap_functions)
         if isinstance(node.op, ast.Add):
-            return rf"{left} + {right}"
+            return _chain_latex("sum", left, " + ", right)
         if isinstance(node.op, ast.Sub):
             if _needs_group(node.right):
                 right = _wrap_latex(right)
-            return rf"{left} - {right}"
+            return _chain_latex("sum", left, " - ", right)
         if isinstance(node.op, ast.Mult):
             return _symbolic_product_latex(node.left, node.right, left, right)
         if isinstance(node.op, ast.Div):
-            return rf"\frac{{{left}}}{{{right}}}"
+            return _frac_latex(left, right)
         if isinstance(node.op, ast.Pow):
             if isinstance(node.left, ast.BinOp) or _needs_power_wrap_latex(left):
                 left = _wrap_latex(left)
-            return rf"{left}^{{{right}}}"
+            return _suffix_latex(left, rf"^{{{right}}}")
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "sqrt":
-            return rf"\sqrt{{{_symbol_latex_from_ast(node.args[0], wrap_functions)}}}"
+            return _group_latex(r"\sqrt{", _symbol_latex_from_ast(node.args[0], wrap_functions), "}")
         if isinstance(node.func, ast.Name) and node.func.id in TRIG_FUNCTION_NAMES:
             func_latex = TRIG_LATEX[node.func.id]
-            return rf"{func_latex}\left({_symbol_latex_from_ast(node.args[0], wrap_functions)}\right)"
+            return _group_latex(
+                rf"{func_latex}\left(", _symbol_latex_from_ast(node.args[0], wrap_functions), r"\right)"
+            )
         if isinstance(node.func, ast.Name) and node.func.id == "ceil":
-            return rf"\left\lceil {_symbol_latex_from_ast(node.args[0], wrap_functions)} \right\rceil"
+            return _group_latex(
+                r"\left\lceil ", _symbol_latex_from_ast(node.args[0], wrap_functions), r" \right\rceil"
+            )
         if isinstance(node.func, ast.Name) and node.func.id == "floor":
-            return rf"\left\lfloor {_symbol_latex_from_ast(node.args[0], wrap_functions)} \right\rfloor"
+            return _group_latex(
+                r"\left\lfloor ", _symbol_latex_from_ast(node.args[0], wrap_functions), r" \right\rfloor"
+            )
         if isinstance(node.func, ast.Name) and node.func.id == "abs":
-            return rf"\left|{_symbol_latex_from_ast(node.args[0], wrap_functions)}\right|"
+            return _group_latex(r"\left|", _symbol_latex_from_ast(node.args[0], wrap_functions), r"\right|")
         if isinstance(node.func, ast.Name) and node.func.id in MAX_FUNCTION_NAMES:
             args = [_symbol_latex_from_ast(arg, wrap_functions) for arg in node.args]
-            args = _wrap_function_args(args) if wrap_functions else ", ".join(args)
-            return rf"\max\left({args}\right)"
+            return _function_latex("max", args, wrap_functions)
         if isinstance(node.func, ast.Name) and node.func.id in MIN_FUNCTION_NAMES:
             args = [_symbol_latex_from_ast(arg, wrap_functions) for arg in node.args]
-            args = _wrap_function_args(args) if wrap_functions else ", ".join(args)
-            return rf"\min\left({args}\right)"
+            return _function_latex("min", args, wrap_functions)
         if isinstance(node.func, ast.Name) and node.func.id == "mag":
             return _symbol_latex_from_ast(node.args[0], wrap_functions)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "to":
@@ -973,29 +1338,36 @@ def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
     if isinstance(node, ast.UnaryOp):
         value = _value_latex_from_ast(node.operand, namespace, digits, wrap_functions)
         if isinstance(node.op, ast.USub):
-            return f"-{_wrap_latex(value) if _needs_group(node.operand) else value}"
+            if _needs_group(node.operand):
+                value = _wrap_latex(value)
+            return _prefix_latex("-", value)
         return value
     if isinstance(node, ast.BinOp):
         left = _value_latex_from_ast(node.left, namespace, digits, wrap_functions)
         right = _value_latex_from_ast(node.right, namespace, digits, wrap_functions)
         if isinstance(node.op, ast.Add):
-            return rf"{left} + {right}"
+            return _chain_latex("sum", left, " + ", right)
         if isinstance(node.op, ast.Sub):
             if _needs_group(node.right):
                 right = _wrap_latex(right)
-            return rf"{left} - {right}"
+            return _chain_latex("sum", left, " - ", right)
         if isinstance(node.op, ast.Mult):
             # Sums and differences keep their grouping as factors.
             if _needs_group(node.left):
                 left = _wrap_latex(left)
             if _needs_group(node.right):
                 right = _wrap_latex(right)
-            if _unit_latex_from_ast(node.left) is not None or _unit_latex_from_ast(node.right) is not None:
-                return r"\ ".join(part for part in (left, right) if part)
-            return r" \cdot ".join(part for part in (left, right) if part)
+            if not left or not right:
+                return left or right
+            # A unit never leaves the value it belongs to.
+            if _unit_latex_from_ast(node.right) is not None:
+                return _suffix_latex(left, rf"\ {right}")
+            if _unit_latex_from_ast(node.left) is not None:
+                return _prefix_latex(rf"{left}\ ", right)
+            return _chain_latex("prod", left, r" \cdot ", right)
         if isinstance(node.op, ast.Div):
             # Same fraction layout as the symbolic row, so each value sits where its symbol was.
-            return rf"\frac{{{left}}}{{{right}}}"
+            return _frac_latex(left, right)
         if isinstance(node.op, ast.Pow):
             if (
                 isinstance(node.left, ast.BinOp)
@@ -1003,28 +1375,31 @@ def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
                 or _needs_power_wrap_latex(left)
             ):
                 left = _wrap_latex(left)
-            return rf"{left}^{{{right}}}"
+            return _suffix_latex(left, rf"^{{{right}}}")
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "sqrt":
-            return rf"\sqrt{{{_value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)}}}"
+            return _group_latex(
+                r"\sqrt{", _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions), "}"
+            )
         if isinstance(node.func, ast.Name) and node.func.id in TRIG_FUNCTION_NAMES:
             func_latex = TRIG_LATEX[node.func.id]
             arg = _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)
-            return rf"{func_latex}\left({arg}\right)"
+            return _group_latex(rf"{func_latex}\left(", arg, r"\right)")
         if isinstance(node.func, ast.Name) and node.func.id == "ceil":
-            return rf"\left\lceil {_value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)} \right\rceil"
+            arg = _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)
+            return _group_latex(r"\left\lceil ", arg, r" \right\rceil")
         if isinstance(node.func, ast.Name) and node.func.id == "floor":
-            return rf"\left\lfloor {_value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)} \right\rfloor"
+            arg = _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)
+            return _group_latex(r"\left\lfloor ", arg, r" \right\rfloor")
         if isinstance(node.func, ast.Name) and node.func.id == "abs":
-            return rf"\left|{_value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)}\right|"
+            arg = _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)
+            return _group_latex(r"\left|", arg, r"\right|")
         if isinstance(node.func, ast.Name) and node.func.id in MAX_FUNCTION_NAMES:
             args = [_value_latex_from_ast(arg, namespace, digits, wrap_functions) for arg in node.args]
-            args = _wrap_function_args(args) if wrap_functions else ", ".join(args)
-            return rf"\max\left({args}\right)"
+            return _function_latex("max", args, wrap_functions)
         if isinstance(node.func, ast.Name) and node.func.id in MIN_FUNCTION_NAMES:
             args = [_value_latex_from_ast(arg, namespace, digits, wrap_functions) for arg in node.args]
-            args = _wrap_function_args(args) if wrap_functions else ", ".join(args)
-            return rf"\min\left({args}\right)"
+            return _function_latex("min", args, wrap_functions)
         if isinstance(node.func, ast.Name) and node.func.id == "mag":
             return q_latex(eval(ast.unparse(node), namespace), digits)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "to":
