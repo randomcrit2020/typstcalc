@@ -31,6 +31,16 @@ To print a value that was already defined or calculated in an earlier
 
     A_s_8 | Area of reinforcement # 8
 
+Sums over tabulated data use arrays and sum(...), rendered as a summation over
+i.  "define hidden" registers arrays that a table already shows:
+
+    %%typstcalc define hidden
+    C_D = [0.7, 1.2] * ureg.dimensionless  # symbol=C_{D,i}
+    A = [12.5, 4.0] * ureg.m**2  # symbol=A_i
+
+    %%typstcalc
+    A_D = sum(C_D * A)  # symbol=A_D | Effective area
+
 The first calculation cell in each IPython session automatically includes the
 raw Typst/MiTeX preamble required by the generated ``#calc-block`` calls.  Use
 ``%%typstcalc ... no-preamble`` only when the document provides a custom
@@ -41,7 +51,8 @@ import ast
 import json
 import math
 import re
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 
 import sympy as sp
 from IPython.display import Markdown, display
@@ -69,6 +80,11 @@ TRIG_LATEX = {"sin": r"\sin", "cos": r"\cos", "tan": r"\tan", "cot": r"\cot"}
 MAX_ALIGNED_ROWS_PER_BLOCK = 9
 MAX_ALIGNED_ROWS_TOGETHER = 15
 WRAPPED_FUNCTION_ARGS_PER_ROW = 2
+# Substituted row of sum(...): factors are written out up to the first limit,
+# then only the value of each term, and beyond the second limit the middle
+# terms are replaced by dots.
+MAX_SUM_TERMS_WITH_FACTORS = 3
+MAX_SUM_TERMS_SHOWN = 12
 
 # Raw Typst emitted before the first calculation block in each IPython session.
 # Keeping this template in the extension makes notebooks self-contained: users
@@ -360,7 +376,29 @@ def cot(value):
     return 1 / tan(value)
 
 
+def _is_array(value):
+    """Tell whether a value holds one entry per item of a summation."""
+
+    magnitude = value.magnitude if isinstance(value, Quantity) else value
+    return isinstance(magnitude, (list, tuple)) or getattr(magnitude, "ndim", 0) == 1
+
+
+def _array_latex(value, digits=4):
+    """Render the entries once and the shared unit after the closing parenthesis."""
+
+    magnitude = value.magnitude if isinstance(value, Quantity) else value
+    body = "" if len(magnitude) == 0 else q_latex(magnitude[0], digits)
+    for entry in magnitude[1:]:
+        body = _chain_latex("args", body, ", ", q_latex(entry, digits))
+    latex = _wrap_latex(body)
+    if isinstance(value, Quantity) and not value.unitless:
+        latex = _suffix_latex(latex, rf"\ {format(value.units, '~L')}")
+    return latex
+
+
 def q_latex(value, digits=4):
+    if _is_array(value):
+        return _array_latex(value, digits)
     if isinstance(value, Quantity):
         if value.dimensionless:
             return f"{value.magnitude:.{digits}g}"
@@ -374,6 +412,20 @@ def q_latex(value, digits=4):
 
 def _needs_group(node):
     return isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub))
+
+
+def _is_sum_call(node):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "sum"
+    )
+
+
+def _sum_argument(node):
+    if len(node.args) != 1 or node.keywords:
+        raise ValueError("sum() in typstcalc takes exactly one expression")
+    return node.args[0]
 
 
 def _unit_from_ast(node):
@@ -816,6 +868,7 @@ def register(ipython):
         define_mode = bool(options & {"define", "definitions", "defs", "vars"})
         wrap_functions = bool(options & {"wrap", "breaks", "linebreaks", "autobreaks", "auto-breaks", "cortes"})
         keep_aligned = bool(options & {"align", "aligned", "together"})
+        hidden = bool(options & {"hidden", "hide"})
         auto_break = not options & {"nobreak", "no-break", "nobreaks", "no-breaks"}
         manual_preamble = bool(
             options
@@ -876,7 +929,7 @@ def register(ipython):
                 calc_rows.extend(_calculation_rows(calc_vars[name], expression, result, namespace, wrap_functions=wrap_functions))
 
         output_rows = rows if define_mode else calc_rows
-        if output_rows:
+        if output_rows and not hidden:
             if manual_preamble:
                 preamble_emitted = True
             output = typst_output(
@@ -1229,7 +1282,7 @@ def _is_numeric_leaf(node):
 
 def _symbolic_product_latex(left_node, right_node, left, right):
     """Join two factors so adjacent numbers, units and symbols stay readable."""
-    if _needs_group(left_node):
+    if _needs_group(left_node) or _is_sum_call(_edge_leaf(left_node, "right")):
         left = _wrap_latex(left)
     if _needs_group(right_node) or isinstance(right_node, ast.UnaryOp):
         right = _wrap_latex(right)
@@ -1282,9 +1335,19 @@ def _symbol_latex_from_ast(node, wrap_functions=False):
         if isinstance(node.op, ast.Div):
             return _frac_latex(left, right)
         if isinstance(node.op, ast.Pow):
-            if isinstance(node.left, ast.BinOp) or _needs_power_wrap_latex(left):
+            if (
+                isinstance(node.left, ast.BinOp)
+                or _is_sum_call(node.left)
+                or _needs_power_wrap_latex(left)
+            ):
                 left = _wrap_latex(left)
             return _suffix_latex(left, rf"^{{{right}}}")
+    if _is_sum_call(node):
+        argument = _sum_argument(node)
+        body = _symbol_latex_from_ast(argument, wrap_functions)
+        if _needs_group(argument):
+            body = _wrap_latex(body)
+        return _group_latex(r"\sum_{i} ", body, "")
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "sqrt":
             return _group_latex(r"\sqrt{", _symbol_latex_from_ast(node.args[0], wrap_functions), "}")
@@ -1321,6 +1384,79 @@ def _symbolic_latex(expression, wrap_functions=False):
     return _symbol_latex_from_ast(node, wrap_functions)
 
 
+@contextmanager
+def _summation_item(names, index):
+    """Replace every array variable by one of its entries."""
+
+    saved = {name: calc_vars[name] for name in names}
+    try:
+        for name, calc_var in saved.items():
+            calc_vars[name] = replace(calc_var, value=calc_var.value[index])
+        yield
+    finally:
+        calc_vars.update(saved)
+
+
+def _add_term_latex(total, term):
+    """Append one term of a written-out summation, with its own sign."""
+
+    if total is None:
+        return term
+    if term.startswith("-"):
+        return _chain_latex("sum", total, " + ", _wrap_latex(term))
+    return _chain_latex("sum", total, " + ", term)
+
+
+def _sum_value_latex(node, namespace, digits, wrap_functions):
+    """Write a summation out, term by term.
+
+    Short sums show the factors of each term.  Longer ones show the value of
+    each term, which is what a supporting table lists, and very long ones
+    keep only the first terms and the last.
+    """
+
+    argument = _sum_argument(node)
+    terms = eval(ast.unparse(argument), namespace)
+    if not _is_array(terms):
+        raise ValueError(f"sum() needs an array expression: {ast.unparse(node)}")
+    count = len(terms)
+    total = None
+    if count <= MAX_SUM_TERMS_WITH_FACTORS:
+        arrays = {
+            leaf.id
+            for leaf in ast.walk(argument)
+            if isinstance(leaf, ast.Name)
+            and leaf.id in calc_vars
+            and _is_array(calc_vars[leaf.id].value)
+        }
+        for index in range(count):
+            with _summation_item(arrays, index):
+                term = _value_latex_from_ast(argument, namespace, digits, wrap_functions)
+            if _needs_group(argument):
+                term = _wrap_latex(term)
+            total = _add_term_latex(total, term)
+        return total if total is not None else "0"
+
+    magnitudes = terms.magnitude if isinstance(terms, Quantity) else terms
+    shown = [q_latex(magnitude, digits) for magnitude in magnitudes]
+    if count > MAX_SUM_TERMS_SHOWN:
+        shown = [*shown[: MAX_SUM_TERMS_SHOWN - 1], r"\dots", shown[-1]]
+    for term in shown:
+        total = _add_term_latex(total, term)
+    if isinstance(terms, Quantity) and not terms.unitless:
+        total = _suffix_latex(_wrap_latex(total), rf"\ {format(terms.units, '~L')}")
+    return total
+
+
+def _needs_value_group(node, latex):
+    """Tell whether an operand must be grouped in the substituted row."""
+
+    if _needs_group(node):
+        return True
+    tree = _node(latex)
+    return _is_sum_call(node) and not isinstance(tree, str) and tree[0] == "s" and tree[2] == "sum"
+
+
 def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
     unit_latex = _unit_latex_from_ast(node)
     if unit_latex is not None:
@@ -1338,7 +1474,7 @@ def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
     if isinstance(node, ast.UnaryOp):
         value = _value_latex_from_ast(node.operand, namespace, digits, wrap_functions)
         if isinstance(node.op, ast.USub):
-            if _needs_group(node.operand):
+            if _needs_value_group(node.operand, value):
                 value = _wrap_latex(value)
             return _prefix_latex("-", value)
         return value
@@ -1348,14 +1484,14 @@ def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
         if isinstance(node.op, ast.Add):
             return _chain_latex("sum", left, " + ", right)
         if isinstance(node.op, ast.Sub):
-            if _needs_group(node.right):
+            if _needs_value_group(node.right, right):
                 right = _wrap_latex(right)
             return _chain_latex("sum", left, " - ", right)
         if isinstance(node.op, ast.Mult):
             # Sums and differences keep their grouping as factors.
-            if _needs_group(node.left):
+            if _needs_value_group(node.left, left):
                 left = _wrap_latex(left)
-            if _needs_group(node.right):
+            if _needs_value_group(node.right, right):
                 right = _wrap_latex(right)
             if not left or not right:
                 return left or right
@@ -1371,11 +1507,14 @@ def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
         if isinstance(node.op, ast.Pow):
             if (
                 isinstance(node.left, ast.BinOp)
+                or _is_sum_call(node.left)
                 or (isinstance(node.left, ast.Name) and node.left.id in calc_vars)
                 or _needs_power_wrap_latex(left)
             ):
                 left = _wrap_latex(left)
             return _suffix_latex(left, rf"^{{{right}}}")
+    if _is_sum_call(node):
+        return _sum_value_latex(node, namespace, digits, wrap_functions)
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "sqrt":
             return _group_latex(

@@ -374,5 +374,105 @@ class BreakTreeTests(unittest.TestCase):
         self.assertIn("min-scale: 0.9", typstcalc.TYPST_PREAMBLE)
 
 
+class SummationTests(unittest.TestCase):
+    """sum(...) over arrays renders as a summation and as its written-out terms."""
+
+    def setUp(self):
+        ureg = typstcalc.ureg
+        saved = dict(typstcalc.calc_vars)
+        self.addCleanup(typstcalc.calc_vars.update, saved)
+        self.addCleanup(typstcalc.calc_vars.clear)
+        self.ns = {"ureg": ureg}
+        self.define("m", "m_i", [4.25, 2.5] * ureg.tonne)
+        self.define("x", "x_i", [1.5, 3.0] * ureg.m)
+        self.define("g", "g", 9.81 * ureg.m / ureg.s**2)
+        self.define("c", "C_{D,i}", [0.7, 1.2, 2.0, 2.1] * ureg.dimensionless)
+        self.define("a", "A_i", [10.0, 5.0, 2.0, 1.0] * ureg.m**2)
+
+    def define(self, name, symbol, value):
+        self.ns[name] = value
+        typstcalc.calc_vars[name] = typstcalc._calc_var(name, symbol, value, "")
+
+    def sub(self, expression):
+        return typstcalc._substituted_latex(expression, self.ns)
+
+    def test_symbolic_row_uses_the_summation_sign(self):
+        self.assertEqual(typstcalc._symbolic_latex("sum(c*a)"), r"\sum_{i} C_{D,i} A_{i}")
+        self.assertEqual(typstcalc._symbolic_latex("g*sum(m*x)"), r"g \sum_{i} m_{i} x_{i}")
+
+    def test_summation_is_grouped_where_it_would_be_ambiguous(self):
+        grouped = r"\left(\sum_{i} m_{i} x_{i}\right)"
+        self.assertEqual(typstcalc._symbolic_latex("sum(m*x)*g"), grouped + " g")
+        self.assertEqual(typstcalc._symbolic_latex("sum(m*x)**2"), grouped + "^{2}")
+        self.assertEqual(
+            typstcalc._symbolic_latex("sum(m + x)"), r"\sum_{i} \left(m_{i} + x_{i}\right)"
+        )
+
+    def test_short_sum_writes_every_factor(self):
+        terms = (
+            r"4.25\ \mathrm{t} \cdot 1.5\ \mathrm{m} + 2.5\ \mathrm{t} \cdot 3\ \mathrm{m}"
+        )
+        self.assertEqual(self.sub("sum(m*x)"), terms)
+        self.assertEqual(
+            self.sub("g*sum(m*x)"),
+            r"9.81\ \frac{\mathrm{m}}{\mathrm{s}^{2}} \cdot \left(" + terms + r"\right)",
+        )
+        self.assertEqual(self.sub("5 - sum(m*x)"), r"5 - \left(" + terms + r"\right)")
+
+    def test_array_values_are_restored_after_writing_the_terms(self):
+        self.sub("sum(m*x)")
+        self.assertEqual(len(typstcalc.calc_vars["m"].value), 2)
+
+    def test_longer_sum_writes_the_value_of_each_term(self):
+        self.assertEqual(
+            self.sub("sum(c*a)"), r"\left(7 + 6 + 4 + 2.1\right)\ \mathrm{m}^{2}"
+        )
+        self.assertEqual(
+            self.sub("2*sum(c*a)"), r"2 \cdot \left(7 + 6 + 4 + 2.1\right)\ \mathrm{m}^{2}"
+        )
+
+    def test_very_long_sum_is_shortened(self):
+        self.define("n", "n_i", list(range(1, 21)) * typstcalc.ureg.dimensionless)
+        latex = self.sub("sum(n)")
+        self.assertTrue(latex.startswith("1 + 2 + 3"))
+        self.assertTrue(latex.endswith(r"11 + \dots + 20"))
+
+    def test_negative_terms_are_grouped(self):
+        self.define("v", "v_i", [4, -3] * typstcalc.ureg.kN)
+        self.assertEqual(
+            self.sub("sum(v)"), r"4\ \mathrm{kN} + \left(-3\ \mathrm{kN}\right)"
+        )
+
+    def test_scalar_argument_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "array expression"):
+            self.sub("sum(g)")
+
+    def test_array_definition_lists_its_entries(self):
+        self.assertEqual(
+            typstcalc.q_latex(self.ns["m"]), r"\left(4.25, 2.5\right)\ \mathrm{t}"
+        )
+
+    def test_hidden_cell_registers_without_printing(self):
+        class FakeIPython:
+            def __init__(self):
+                self.user_ns = {}
+                self.magic = None
+
+            def register_magic_function(self, function, *_args):
+                self.magic = function
+
+        shell = FakeIPython()
+        with patch.object(typstcalc, "display") as mocked_display:
+            typstcalc.register(shell)
+            shell.magic("define hidden", "hid_a = [1, 2] * ureg.m  # symbol=a_i")
+            mocked_display.assert_not_called()
+            shell.magic("", "hid_s = sum(hid_a)  # symbol=S")
+
+        output = mocked_display.call_args.args[0].data
+        self.assertIn("#let calc-block", output)
+        self.assertIn(r"\\sum_{i} ", output)
+        self.assertEqual(shell.user_ns["hid_s"], 3 * typstcalc.ureg.m)
+
+
 if __name__ == "__main__":
     unittest.main()

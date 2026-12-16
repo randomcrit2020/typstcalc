@@ -304,6 +304,7 @@ The extension currently recognizes these mathematical helpers:
 - `abs(x)`
 - `ceil(x)` and `floor(x)`
 - `max(...)` and `min(...)`
+- `sum(...)` over arrays, described in [Summations](#summations)
 
 Example:
 
@@ -340,6 +341,44 @@ E_c = 4700 * sqrt(mag(f_c, ureg.MPa)) * ureg.MPa >> ureg.GPa
 
 Here, `mag(f_c, ureg.MPa)` converts `f_c` to MPa and returns its numerical
 magnitude. The expression then reapplies the correct output unit.
+
+### Summations
+
+`sum(...)` of an array expression renders as a summation over $i$. Define the
+data as lists multiplied by their unit, and give each array a symbol with the
+index `i`:
+
+```python
+%%typstcalc define
+m = [4.25, 2.5] * ureg.tonne  # symbol=m_i | Mass of each part
+x = [1.5, 3.0] * ureg.m          # symbol=x_i | Distance to the axis
+g = 9.81 * ureg.m / ureg.s**2    # Gravity
+```
+
+```python
+%%typstcalc
+M_g = g * sum(m * x) >> ureg.kN * ureg.m  # symbol=M_g | Moment of the self-weight
+```
+
+This renders $M_g = g \sum_i m_i x_i$, then the substituted values and the
+result. Use `ureg.dimensionless` as the unit of plain coefficients.
+
+The substituted row adapts to the number of terms:
+
+| Terms | Substituted row |
+|---|---|
+| Up to 3 | Every factor: $4.25\ \mathrm{t} \cdot 1.5\ \mathrm{m} + \dots$ |
+| 4 to 12 | The value of each term, with the shared unit after the parenthesis |
+| More than 12 | The first 11 terms, dots, and the last term |
+
+When a table already lists the data, add `hidden` to the definition cell. It
+registers the values and symbols without printing anything:
+
+```python
+%%typstcalc define hidden
+C_D = [0.7, 1.2, 2.1] * ureg.dimensionless  # symbol=C_{D,i}
+A = [12.5, 4.0, 3.2] * ureg.m**2         # symbol=A_i
+```
 
 ### Adding another function
 
