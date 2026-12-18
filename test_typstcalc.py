@@ -500,6 +500,14 @@ class TranscendentalFunctionTests(unittest.TestCase):
         self.assertAlmostEqual(typstcalc.exp(0.5 * ureg.dimensionless), math.exp(0.5))
         self.assertAlmostEqual(typstcalc.ln(math.e), 1.0)
 
+    def test_sqrt_keeps_the_unit_of_a_quantity(self):
+        ureg = typstcalc.ureg
+        omega = typstcalc.sqrt((1600 * ureg.kN / ureg.m) / (10132 * ureg.kg))
+        self.assertAlmostEqual(omega.to(1 / ureg.s).magnitude, math.sqrt(1.6e6 / 10132))
+        period = 2 * math.pi * typstcalc.sqrt((10132 * ureg.kg) / (1600 * ureg.kN / ureg.m))
+        self.assertAlmostEqual(period.to(ureg.s).magnitude, 2 * math.pi * math.sqrt(10132 / 1.6e6))
+        self.assertEqual(typstcalc.sqrt(9), 3.0)
+
     def test_dimensional_argument_is_rejected(self):
         with self.assertRaises(DimensionalityError):
             typstcalc.ln(5 * typstcalc.ureg.cm)

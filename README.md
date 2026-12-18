@@ -344,6 +344,10 @@ silently dropping the unit. A logarithmic decrement, for example:
 zeta = ln(u_1 / u_2) / (2 * pi * j)  # Damping ratio from j cycles
 ```
 
+`sqrt` keeps the unit of a quantity, so a natural frequency can be written
+directly as `omega_n = sqrt(k / m) >> ureg.rad / ureg.s` and a period as
+`T_n = 2 * pi * sqrt(m / k) >> ureg.s`.
+
 The trigonometric helpers accept plain radians or Pint angle quantities such
 as `30 * ureg.degree`. For dimensional quantities, convert to a magnitude
 before applying a function that expects a plain number:

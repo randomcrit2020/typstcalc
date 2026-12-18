@@ -60,7 +60,13 @@ from pint import Quantity, UnitRegistry
 
 ureg = UnitRegistry()
 Q_ = ureg.Quantity
-sqrt = math.sqrt
+def sqrt(value):
+    # A quantity keeps its unit (sqrt of s^2 is s); a plain number uses math.sqrt.
+    if isinstance(value, Quantity):
+        return value**0.5
+    return math.sqrt(value)
+
+
 ceil = math.ceil
 floor = math.floor
 calc_max = max
