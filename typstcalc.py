@@ -73,6 +73,9 @@ MAX_FUNCTION_NAMES = {"max", "calc_max"}
 MIN_FUNCTION_NAMES = {"min"}
 TRIG_FUNCTION_NAMES = {"sin", "cos", "tan", "cot"}
 TRIG_LATEX = {"sin": r"\sin", "cos": r"\cos", "tan": r"\tan", "cot": r"\cot"}
+# Functions of a dimensionless argument, written like the trigonometric ones.
+TRANSCENDENTAL_LATEX = {"ln": r"\ln", "exp": r"\exp"}
+FUNCTION_LATEX = {**TRIG_LATEX, **TRANSCENDENTAL_LATEX}
 # Keeping each generated grid short gives the Typst page builder frequent,
 # useful break points and avoids both bottom-margin overflow and avoidable
 # half-empty pages.  The historical constant names remain part of the small
@@ -374,6 +377,22 @@ def tan(value):
 
 def cot(value):
     return 1 / tan(value)
+
+
+def _dimensionless_magnitude(value):
+    # A logarithm or exponential of a dimensional quantity has no meaning; Pint
+    # raises DimensionalityError here instead of silently dropping the unit.
+    if hasattr(value, "to"):
+        return value.to(ureg.dimensionless).magnitude
+    return value
+
+
+def ln(value):
+    return math.log(_dimensionless_magnitude(value))
+
+
+def exp(value):
+    return math.exp(_dimensionless_magnitude(value))
 
 
 def _is_array(value):
@@ -859,6 +878,10 @@ def register(ipython):
     namespace.setdefault("cos", cos)
     namespace.setdefault("tan", tan)
     namespace.setdefault("cot", cot)
+    namespace.setdefault("ln", ln)
+    namespace.setdefault("exp", exp)
+    # pi stays a symbol in both the symbolic and the substituted rows.
+    namespace.setdefault("pi", math.pi)
     namespace.setdefault("calc_vars", calc_vars)
     preamble_emitted = False
 
@@ -1221,6 +1244,10 @@ def _sympy_from_ast(node, used_names):
             return sp.sqrt(_sympy_from_ast(node.args[0], used_names))
         if isinstance(node.func, ast.Name) and node.func.id in TRIG_FUNCTION_NAMES:
             return getattr(sp, node.func.id)(_sympy_from_ast(node.args[0], used_names))
+        if isinstance(node.func, ast.Name) and node.func.id == "ln":
+            return sp.log(_sympy_from_ast(node.args[0], used_names))
+        if isinstance(node.func, ast.Name) and node.func.id == "exp":
+            return sp.exp(_sympy_from_ast(node.args[0], used_names))
         if isinstance(node.func, ast.Name) and node.func.id == "ceil":
             return sp.ceiling(_sympy_from_ast(node.args[0], used_names))
         if isinstance(node.func, ast.Name) and node.func.id == "floor":
@@ -1351,8 +1378,8 @@ def _symbol_latex_from_ast(node, wrap_functions=False):
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "sqrt":
             return _group_latex(r"\sqrt{", _symbol_latex_from_ast(node.args[0], wrap_functions), "}")
-        if isinstance(node.func, ast.Name) and node.func.id in TRIG_FUNCTION_NAMES:
-            func_latex = TRIG_LATEX[node.func.id]
+        if isinstance(node.func, ast.Name) and node.func.id in FUNCTION_LATEX:
+            func_latex = FUNCTION_LATEX[node.func.id]
             return _group_latex(
                 rf"{func_latex}\left(", _symbol_latex_from_ast(node.args[0], wrap_functions), r"\right)"
             )
@@ -1520,8 +1547,8 @@ def _value_latex_from_ast(node, namespace, digits=4, wrap_functions=False):
             return _group_latex(
                 r"\sqrt{", _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions), "}"
             )
-        if isinstance(node.func, ast.Name) and node.func.id in TRIG_FUNCTION_NAMES:
-            func_latex = TRIG_LATEX[node.func.id]
+        if isinstance(node.func, ast.Name) and node.func.id in FUNCTION_LATEX:
+            func_latex = FUNCTION_LATEX[node.func.id]
             arg = _value_latex_from_ast(node.args[0], namespace, digits, wrap_functions)
             return _group_latex(rf"{func_latex}\left(", arg, r"\right)")
         if isinstance(node.func, ast.Name) and node.func.id == "ceil":

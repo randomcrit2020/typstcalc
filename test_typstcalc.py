@@ -1,5 +1,8 @@
+import math
 import unittest
 from unittest.mock import patch
+
+from pint.errors import DimensionalityError
 
 import typstcalc
 
@@ -472,6 +475,54 @@ class SummationTests(unittest.TestCase):
         self.assertIn("#let calc-block", output)
         self.assertIn(r"\\sum_{i} ", output)
         self.assertEqual(shell.user_ns["hid_s"], 3 * typstcalc.ureg.m)
+
+
+class TranscendentalFunctionTests(unittest.TestCase):
+    """ln, exp and pi, as used for logarithmic decrements and natural frequencies."""
+
+    def setUp(self):
+        ureg = typstcalc.ureg
+        self.ns = {"ureg": ureg, "ln": typstcalc.ln, "exp": typstcalc.exp, "pi": math.pi}
+
+    def test_ln_and_exp_render_like_named_functions(self):
+        self.assertEqual(typstcalc._symbolic_latex("ln(u_1/u_2)"), r"\ln\left(\frac{u_{1}}{u_{2}}\right)")
+        self.assertEqual(typstcalc._symbolic_latex("exp(2*pi*zeta)"), r"\exp\left(2 \pi \zeta\right)")
+
+    def test_substituted_row_keeps_the_function_and_pi(self):
+        self.assertEqual(
+            typstcalc._substituted_latex("ln(5/2.5)/(2*pi*4)", self.ns),
+            r"\frac{\ln\left(\frac{5}{2.5}\right)}{2 \cdot \pi \cdot 4}",
+        )
+
+    def test_values_of_dimensionless_quantities(self):
+        ureg = typstcalc.ureg
+        self.assertAlmostEqual(typstcalc.ln((5 * ureg.cm) / (2.5 * ureg.cm)), math.log(2))
+        self.assertAlmostEqual(typstcalc.exp(0.5 * ureg.dimensionless), math.exp(0.5))
+        self.assertAlmostEqual(typstcalc.ln(math.e), 1.0)
+
+    def test_dimensional_argument_is_rejected(self):
+        with self.assertRaises(DimensionalityError):
+            typstcalc.ln(5 * typstcalc.ureg.cm)
+        with self.assertRaises(DimensionalityError):
+            typstcalc.exp(1 * typstcalc.ureg.s)
+
+    def test_magic_provides_the_functions_and_pi(self):
+        class FakeIPython:
+            def __init__(self):
+                self.user_ns = {}
+                self.magic = None
+
+            def register_magic_function(self, function, *_args):
+                self.magic = function
+
+        shell = FakeIPython()
+        with patch.object(typstcalc, "display") as mocked_display:
+            typstcalc.register(shell)
+            shell.magic("define hidden", "u_a = 5 * ureg.cm\nu_b = 2.5 * ureg.cm\nj_c = 4")
+            shell.magic("", "zeta_t = ln(u_a/u_b)/(2*pi*j_c)  # symbol=\\zeta")
+        self.assertAlmostEqual(float(shell.user_ns["zeta_t"]), math.log(2) / (8 * math.pi))
+        output = mocked_display.call_args.args[0].data
+        self.assertIn(r"\\ln\\left(", output)
 
 
 if __name__ == "__main__":

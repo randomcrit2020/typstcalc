@@ -301,6 +301,7 @@ The extension currently recognizes these mathematical helpers:
 
 - `sqrt(x)`
 - `sin(x)`, `cos(x)`, `tan(x)`, and `cot(x)`
+- `ln(x)` and `exp(x)`, whose argument must be dimensionless
 - `abs(x)`
 - `ceil(x)` and `floor(x)`
 - `max(...)` and `min(...)`
@@ -328,6 +329,19 @@ V_abs = abs(V_1)               # Absolute value
 V_max = max(V_1, V_2)          # Maximum
 n_up = ceil(n)                 # Round upward
 n_down = floor(n)              # Round downward
+```
+
+The name `pi` is predefined. It stays the symbol $\pi$ in the substituted row
+as well, so `2 * pi / T_n` substitutes as $\frac{2 \cdot \pi}{0.5\ \mathrm{s}}$.
+
+`ln` and `exp` take a ratio of like quantities or a plain number. A ratio such
+as `u_1 / u_2` with both amplitudes in centimetres is accepted; a dimensional
+argument such as `ln(u_1)` raises Pint's `DimensionalityError` instead of
+silently dropping the unit. A logarithmic decrement, for example:
+
+```python
+%%typstcalc
+zeta = ln(u_1 / u_2) / (2 * pi * j)  # Damping ratio from j cycles
 ```
 
 The trigonometric helpers accept plain radians or Pint angle quantities such
@@ -383,29 +397,31 @@ A = [12.5, 4.0, 3.2] * ureg.m**2         # symbol=A_i
 ### Adding another function
 
 A new function must be available to Python and understood by both equation
-rendering passes. For example, to add natural logarithms as `ln(x)`:
+rendering passes. For example, to add base-10 logarithms as `log10(x)`:
 
-1. Define the evaluator near the other helpers:
+1. Define the evaluator near the other helpers. Reuse
+   `_dimensionless_magnitude` so a dimensional argument is rejected:
 
    ```python
-   def ln(value):
-       return math.log(value)
+   def log10(value):
+       return math.log10(_dimensionless_magnitude(value))
    ```
 
 2. Add it to the notebook namespace inside `register`:
 
    ```python
-   namespace.setdefault("ln", ln)
+   namespace.setdefault("log10", log10)
    ```
 
-3. Add an `ast.Call` branch to both `_symbol_latex_from_ast` and
-   `_value_latex_from_ast`, rendering the function as `\ln\left(...\right)`.
+3. Add it to `TRANSCENDENTAL_LATEX` as `"log10": r"\log_{10}"`, which renders
+   it in both rows like `ln` and `exp`, and add a branch to `_sympy_from_ast`
+   that returns `sp.log(argument, 10)`.
 
 After those additions, it can be used normally:
 
 ```python
 %%typstcalc
-y = ln(x)  # Natural logarithm
+y = log10(x)  # Common logarithm
 ```
 
 Defining a Python function in the notebook is sufficient for evaluation but
